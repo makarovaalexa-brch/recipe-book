@@ -19,7 +19,8 @@ const store = {
 
 let D = store.get('cache', null); // everything from bootstrap
 const UI = {
-  week: weekOf(new Date()),
+  // An extra trip (Christmas…) that was open stays open after a refresh; otherwise the current week.
+  week: (k => (k && D && trip(k) ? k : weekOf(new Date())))(store.get('weekKey', '')),
   rFilter: 'all', rSort: 'recent', rq: '',
   portions: {}, got: {}, step: {}, swaps: {},
   draft: store.get('draft', null),
@@ -1822,6 +1823,7 @@ function route() {
 
 function render() {
   const rt = route();
+  store.set('weekKey', isTrip(UI.week) ? UI.week : '');
   document.querySelectorAll('.tabs a').forEach(a => {
     const tab = a.dataset.tab;
     a.classList.toggle('on', tab === rt.name || (tab === 'recipes' && ['r', 'add', 'edit'].indexOf(rt.name) >= 0) || (tab === 'list' && rt.name === 'items'));
