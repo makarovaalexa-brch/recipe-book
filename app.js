@@ -27,6 +27,8 @@ const UI = {
   basicsOpen: store.get('basicsOpen', false),
   restockOpen: store.get('restockOpen', false),
   listMode: store.get('listMode', 'edit'), // 'shop': tick only, nothing can be hidden or changed by accident
+  list: store.get('listKey', ''), // which shopping list is shown: '' = weekly, else an extra trip's id
+  lastWeek: null, // the week to go back to after looking at an extra trip
   wake: null,
 };
 
@@ -482,6 +484,31 @@ async function savePlan(week, entries) {
   if (rows) { D.plan = D.plan.filter(p => p.week !== week).concat(rows); saveCache(); }
 }
 
+// ------------------------------------------------------- extra trips ---
+/* Extra shopping trips (Christmas, New Year…) have their own plan and their own shopping list, kept apart from
+   the weeks: the plan is stored under the trip's id instead of a week date, and list rows carry it in `list`. */
+function trips() {
+  let t = [];
+  try { t = JSON.parse(S().trips || '[]'); } catch (e) { /* bad value – no trips */ }
+  return t.sort((a, b) => String(a.date || '9').localeCompare(String(b.date || '9')) || a.name.localeCompare(b.name));
+}
+function isTrip(key) { return /^x-/.test(String(key || '')); }
+function trip(key) { return trips().find(t => t.id === key); }
+function tripName(key) { return (trip(key) || {}).name || 'Extra trip'; }
+async function saveTrips(list) {
+  D.settings.trips = JSON.stringify(list);
+  saveCache();
+  render();
+  const res = await run('settingsSave', { settings: { trips: D.settings.trips } });
+  if (res) { D.settings = res.settings; saveCache(); }
+}
+function listRows(key) { return D.list.filter(l => String(l.list || '') === (key || '')); }
+function curList() {
+  if (UI.list && !trip(UI.list)) UI.list = '';
+  return listRows(UI.list);
+}
+function setList(key) { UI.list = key || ''; store.set('listKey', UI.list); }
+
 function planEntry(r, kind, portions) {
   return { recipe_id: r ? r.id : '', title: r ? r.title : '', portions: portions || defPortions(), kind: kind || 'dinner', done: false };
 }
@@ -531,7 +558,8 @@ function groceryEntry(item, qty) {
 function groceryRows(week) {
   const entries = weekEntries(week);
   const skip = new Set(entries.filter(e => e.kind === 'skip').map(e => e.item_id));
-  const rows = D.items.filter(i => yes(i.weekly) && !skip.has(i.id))
+  // Weekly basics belong to the weeks only – an extra trip lists just what it adds.
+  const rows = D.items.filter(i => !isTrip(week) && yes(i.weekly) && !skip.has(i.id))
     .map(i => ({ item_id: i.id, name: i.name, aisle: i.aisle, qty: i.default_qty || '', unit: '', note: '', source: 'basic', status: yes(i.staple) ? 'check' : '' }));
   entries.filter(e => e.kind === 'item').forEach(e => {
     const it = D.items.find(i => i.id === e.item_id) || {};
@@ -544,7 +572,8 @@ function groceryRows(week) {
 
 /** True when the shopping list was made from this week's plan, so making it again should update it. */
 function listIsFor(week) {
-  return S().list_week === week && D.list.some(l => l.source === 'recipe' || l.source === 'basic');
+  const gen = l => l.source === 'recipe' || l.source === 'basic';
+  return isTrip(week) ? listRows(week).some(gen) : S().list_week === week && listRows('').some(gen);
 }
 
 /** mode 'update' keeps ticks and "got it" on rows still needed; 'fresh' starts over. Default: update if the list is for this week. */
@@ -554,19 +583,21 @@ async function buildList(mode) {
   // Store-cupboard staples are asked about ("check you have") rather than assumed.
   const rows = aggregate(entries).map(r => Object.assign(r, { source: 'recipe', status: r.staple ? 'check' : '' }));
   rows.forEach(r => { delete r.staple; });
-  const onList = new Set(D.list.filter(l => l.source === 'manual' && (mode === 'update' || !yes(l.checked))).map(l => l.item_id));
+  const key = isTrip(UI.week) ? UI.week : '';
+  const onList = new Set(listRows(key).filter(l => l.source === 'manual' && (mode === 'update' || !yes(l.checked))).map(l => l.item_id));
   groceryRows(UI.week).forEach(g => {
     if (onList.has(g.item_id)) return;
     const r = rows.find(x => x.item_id === g.item_id);
     if (!r) rows.push(g);
     else if (g.qty) Object.assign(r, { qty: [r.qty, g.qty].filter(Boolean).join(' + '), status: g.status });
   });
-  const { res: list } = await listCall('listBuild', { rows, mode, week: UI.week });
+  const { res: list } = await listCall('listBuild', { rows, mode, week: UI.week, list: key });
   if (!list) return;
   D.list = withTicks(list);
-  D.settings.list_week = UI.week;
+  if (!key) D.settings.list_week = UI.week;
+  setList(key);
   saveCache();
-  const left = list.filter(l => !yes(l.checked)).length;
+  const left = listRows(key).filter(l => !yes(l.checked)).length;
   toast(mode === 'update' ? 'List updated – your ticks are kept (' + left + ' to get)' : 'Shopping list ready – ' + left + ' items');
   UI.listMode = 'edit';
   store.set('listMode', 'edit');
@@ -577,26 +608,43 @@ async function buildList(mode) {
 
 const VIEWS = {};
 
+/** Weeks / extra trips switcher at the top of the Week tab. */
+function tripsBar() {
+  const on = UI.week;
+  return `<div class="chips trips">
+    <button class="chip ${isTrip(on) ? '' : 'on'}" data-act="tripWeeks">🗓 Weeks</button>
+    ${trips().map(t => `<button class="chip ${on === t.id ? 'on' : ''}" data-act="tripOpen" data-k="${esc(t.id)}">${esc(t.name)}</button>`).join('')}
+    <button class="chip" data-act="tripNew" title="Plan an extra shopping trip, e.g. Christmas">＋ Extra trip</button>
+  </div>`;
+}
+
 VIEWS.week = () => {
+  if (isTrip(UI.week) && !trip(UI.week)) UI.week = UI.lastWeek || weekOf(new Date());
   const wk = UI.week;
+  const xt = isTrip(wk);
+  const t = xt ? trip(wk) : null;
   const entries = weekEntries(wk);
   const meals = k => entries.filter(e => kindOf(e) === k);
   const dinners = meals('dinner');
   const target = num(S().dinners_per_week, 4);
   const thisWeek = wk === weekOf(new Date());
-  return demoBanner() + `
-    <div class="row">
+  const head = xt ? `<div class="row">
+      <div class="grow weekhead"><b>${esc(t.name)}</b>
+        <div class="muted small">${t.date ? 'Shopping ' + nice(t.date, { weekday: 'short', day: 'numeric', month: 'short' }) + ' · ' : ''}its own plan and list – the weeks aren't touched</div></div>
+      <button class="ghost small" data-act="tripEdit" data-k="${esc(wk)}" aria-label="Rename or delete">⋯</button>
+    </div>` : `<div class="row">
       <button class="ghost weeknav" data-act="weekMove" data-n="-7" aria-label="Previous week">‹</button>
       <div class="grow weekhead"><b>${thisWeek ? 'This week' : 'Week of ' + nice(wk, { weekday: 'short', day: 'numeric', month: 'short' })}</b>
         <div class="muted small">${nice(wk)} – ${nice(addDays(wk, 6))}</div></div>
       <button class="ghost weeknav" data-act="weekMove" data-n="7" aria-label="Next week">›</button>
-    </div>
-    <h2>Dinners <span class="muted small">${dinners.length}/${target}</span></h2>
-    ${weekHealth(dinners)}
+    </div>`;
+  return demoBanner() + tripsBar() + head + `
+    <h2>${xt ? 'Mains' : 'Dinners'} ${xt ? '' : `<span class="muted small">${dinners.length}/${target}</span>`}</h2>
+    ${xt ? '' : weekHealth(dinners)}
     <div class="stack">${dinners.map(mealCard).join('') || '<div class="empty">Nothing planned yet.</div>'}</div>
     ${wishRow(entries)}
     <div class="row" style="margin-top:12px">
-      ${dinners.length < target ? '<button class="primary" data-act="suggestWeek">✨ Suggest ' + (target - dinners.length) + '</button>' : ''}
+      ${!xt && dinners.length < target ? '<button class="primary" data-act="suggestWeek">✨ Suggest ' + (target - dinners.length) + '</button>' : ''}
       <button data-act="openPicker" data-kind="dinner">＋ Add</button>
       <button data-act="openClassics" data-kind="dinner">🎓 Classics</button>
     </div>
@@ -604,15 +652,16 @@ VIEWS.week = () => {
     <div class="stack">${meals('baking').map(mealCard).join('') || '<p class="muted small">Cakes, bread, biscuits, puddings…</p>'}</div>
     <div class="row" style="margin-top:12px"><button data-act="openPicker" data-kind="baking">＋ Add baking</button>
       <button data-act="openClassics" data-kind="baking">🎓 Classics</button></div>
-    <h2>Other meals</h2>
+    <h2>${xt ? 'Sides, starters & other' : 'Other meals'}</h2>
     <div class="stack">${meals('other').map(mealCard).join('') || '<p class="muted small">Breakfasts, lunches, sides…</p>'}</div>
     <div class="row" style="margin-top:12px"><button data-act="openPicker" data-kind="other">＋ Add a meal</button></div>
     ${groceriesSection(entries)}
     <hr>
-    <button class="primary" style="width:100%" data-act="buildList" ${entries.length || D.items.some(i => yes(i.weekly)) ? '' : 'disabled'}>🛒 ${listIsFor(UI.week) ? 'Update shopping list' : 'Make shopping list'}</button>
-    <p class="muted small" style="text-align:center">${listIsFor(UI.week)
-      ? 'Adds anything new from this week – what you’ve ticked or marked “got it” stays as it is.'
-      : 'Adds up every ingredient plus the groceries. Store-cupboard things are asked about, and you can tick off anything you already have.'}</p>`;
+    <button class="primary" style="width:100%" data-act="buildList" ${entries.length || (!xt && D.items.some(i => yes(i.weekly))) ? '' : 'disabled'}>🛒 ${listIsFor(wk) ? 'Update' : 'Make'} ${xt ? esc(t.name) + ' list' : 'shopping list'}</button>
+    <p class="muted small" style="text-align:center">${listIsFor(wk)
+      ? 'Adds anything new from ' + (xt ? 'this trip' : 'this week') + ' – what you’ve ticked or marked “got it” stays as it is.'
+      : 'Adds up every ingredient plus the groceries. Store-cupboard things are asked about, and you can tick off anything you already have.'}
+      ${xt ? '<br>A separate list – your weekly shopping list stays as it is.' : ''}</p>`;
 };
 
 /** Things to buy that are not part of a recipe: weekly basics plus anything else this week. */
@@ -622,9 +671,9 @@ function groceriesSection(entries) {
   const basics = D.items.filter(i => yes(i.weekly)).sort((a, b) => a.name.localeCompare(b.name));
   return `<h2>Groceries <span class="muted small">no recipe needed</span></h2>
     <div class="search"><input id="gq" data-in="grocSearch" placeholder="Add anything… e.g. “sugar”, “2 ready desserts”" autocomplete="off" enterkeyhint="done"><div id="gsugg"></div></div>
-    ${extra.length ? `<p class="muted small" style="margin:8px 0 2px">Added for this week – tap to remove</p>` : ''}
+    ${extra.length ? `<p class="muted small" style="margin:8px 0 2px">Added for this ${isTrip(UI.week) ? 'trip' : 'week'} – tap to remove</p>` : ''}
     <div class="chips wrap">${extra.map(e => `<button class="chip on" data-act="unplan" data-id="${e.id}" title="Remove">${esc((e.qty ? e.qty + ' ' : '') + e.title)} ✕</button>`).join('')}</div>
-    ${basics.length ? `<div class="basics">
+    ${basics.length && !isTrip(UI.week) ? `<div class="basics">
       <button class="basics-head" data-act="toggleBasics" aria-expanded="${UI.basicsOpen}">
         <span class="grow">Weekly basics</span>
         <span class="muted small">${basics.filter(i => !skip.has(i.id)).length} of ${basics.length} on the list</span>
@@ -655,7 +704,7 @@ function restockSection(extra) {
         <span class="muted small">${n ? n + ' added' : 'check cupboards'}</span>
         <span class="chev">${UI.restockOpen ? '−' : '+'}</span>
       </button>
-      ${UI.restockOpen ? `<p class="muted small" style="margin:8px 0 4px">Tick anything that's running out – it goes on this week's list.</p>
+      ${UI.restockOpen ? `<p class="muted small" style="margin:8px 0 4px">Tick anything that's running out – it goes on this ${isTrip(UI.week) ? 'trip' : 'week'}'s list.</p>
       ${aisles.map(a => `<h3 class="restock-aisle">${esc(a)}</h3><div class="basics-list">${groups[a].sort((x, y) => x.name.localeCompare(y.name)).map(i => `<label class="basic-row ${added.has(i.id) ? '' : 'off'}">
         <input type="checkbox" data-act="restockTick" data-id="${i.id}" ${added.has(i.id) ? 'checked' : ''}>
         <span class="grow">${esc(i.name)}</span>${i.default_qty ? `<span class="muted small">${esc(i.default_qty)}</span>` : ''}</label>`).join('')}</div>`).join('')}` : ''}
@@ -717,12 +766,23 @@ function mealCard(e) {
   </div>`;
 }
 
+/** Weekly list / extra trip lists switcher, shown once there are extra trips. */
+function listsBar() {
+  const ts = trips();
+  if (!ts.length) return '';
+  const left = k => listRows(k).filter(l => !yes(l.checked) && l.status !== 'home').length;
+  const chip = (k, label) => `<button class="chip ${UI.list === k ? 'on' : ''}" data-act="pickList" data-k="${esc(k)}">${esc(label)}${left(k) ? ` <span class="muted">${left(k)}</span>` : ''}</button>`;
+  return `<div class="chips trips">${chip('', '🗓 Weekly')}${ts.map(t => chip(t.id, t.name)).join('')}</div>`;
+}
+
 VIEWS.list = () => {
-  const open = D.list.filter(l => !yes(l.checked));
+  const L = curList();
+  const xt = !!UI.list;
+  const open = L.filter(l => !yes(l.checked));
   const ask = open.filter(l => l.status === 'check');
   const home = open.filter(l => l.status === 'home');
   const need = open.filter(l => !l.status);
-  const done = D.list.filter(l => yes(l.checked));
+  const done = L.filter(l => yes(l.checked));
   const shop = UI.listMode === 'shop';
   const groups = {};
   // Ticked rows stay where they are, crossed out, so the list doesn't jump about in the shop.
@@ -735,7 +795,7 @@ VIEWS.list = () => {
     </div>`;
   const rows = a => groups[a].sort((x, y) => x.name.localeCompare(y.name)).map(l => listRow(l, shop)).join('');
   if (shop) {
-    return demoBanner() + modes + `
+    return demoBanner() + listsBar() + modes + `
     <p class="muted small" style="text-align:center;margin:6px 0 0">Tap to cross off. Switch to Editing to change anything.</p>
     ${aisles.map(a => `<div class="aisle"><h3>${esc(a)}</h3>${rows(a)}</div>`).join('') || '<div class="empty">Nothing on the list.</div>'}
     ${done.length ? `<p class="muted small" style="text-align:center;margin-top:14px">✓ ${done.length} of ${done.length + need.length + ask.length} in the trolley</p>` : ''}
@@ -743,9 +803,9 @@ VIEWS.list = () => {
       <button data-act="emailList" data-missing="1">📧 Email what's left</button></div>
       <p class="muted small" style="text-align:center;margin-top:4px">Not in stock? Emails everything not crossed off, to get elsewhere.</p>` : ''}`;
   }
-  return demoBanner() + modes + `
+  return demoBanner() + listsBar() + modes + `
     <div class="search" id="lsearch">
-      <input id="lq" data-in="listSearch" placeholder="Add item… e.g. “2 milk”" autocomplete="off" enterkeyhint="done">
+      <input id="lq" data-in="listSearch" placeholder="${xt ? 'Add to the ' + esc(tripName(UI.list)) + ' list…' : 'Add item… e.g. “2 milk”'}" autocomplete="off" enterkeyhint="done">
       <div id="lsugg"></div>
     </div>
     ${ask.length ? `<div class="card pantry" style="margin-top:14px">
@@ -757,7 +817,8 @@ VIEWS.list = () => {
     </div>` : ''}
     ${need.length && !done.length ? '<p class="muted small" style="margin-bottom:0">Before you go: tap 🏠 on anything you already have at home.</p>' : ''}
     ${aisles.map(a => `<div class="aisle"><h3>${esc(a)}</h3>${rows(a)}</div>`).join('') ||
-      (ask.length ? '' : '<div class="empty">The list is empty.<br>Plan the week and tap “Make shopping list”, or add items above.</div>')}
+      (ask.length ? '' : xt ? `<div class="empty">Nothing on the ${esc(tripName(UI.list))} list yet.<br>Plan it in the Week tab under ${esc(tripName(UI.list))}, or add items above.</div>`
+        : '<div class="empty">The list is empty.<br>Plan the week and tap “Make shopping list”, or add items above.</div>')}
     ${home.length ? `<div class="aisle"><div class="row"><h3 class="grow" style="margin:0">🏠 Already at home (${home.length})</h3>
       <button class="ghost small" data-act="toggleHome">${UI.showHome ? 'hide' : 'show'}</button></div>
       ${UI.showHome ? home.map(l => `<div class="li"><span class="name">${esc(l.name)}<span class="note">${esc(l.qty)}</span></span>
@@ -766,11 +827,13 @@ VIEWS.list = () => {
       <button class="ghost small" data-act="clearChecked">Clear ticked items</button></div>` : ''}
     <hr>
     <div class="row">
-      <button data-act="openBasics">📋 Weekly basics</button>
+      ${xt ? '' : '<button data-act="openBasics">📋 Weekly basics</button>'}
       <button data-act="emailList" ${need.length ? '' : 'disabled'}>✉️ Email list</button>
       <a class="btn" href="#/items">Items</a>
     </div>
-    ${S().list_week ? `<p class="muted small" style="text-align:center;margin-top:16px">List for the week of ${esc(S().list_week)} ·
+    ${xt ? (listIsFor(UI.list) ? `<p class="muted small" style="text-align:center;margin-top:16px">List for ${esc(tripName(UI.list))} ·
+      <button class="ghost small" data-act="freshList">Start a fresh list</button></p>` : '')
+    : S().list_week ? `<p class="muted small" style="text-align:center;margin-top:16px">List for the week of ${esc(S().list_week)} ·
       <button class="ghost small" data-act="freshList">Start a fresh list</button></p>` : ''}`;
 };
 
@@ -882,6 +945,7 @@ VIEWS.r = rt => {
     ${r.wish ? `<p class="wishline">♥ On your wishlist${r.wish !== 'soon' ? ' – ' + esc(r.wish) : ''}</p>` : ''}
     <div class="row" style="margin:12px 0">
       <button class="primary" data-act="addToWeek" data-id="${r.id}">＋ This week</button>
+      ${isTrip(UI.week) && trip(UI.week) ? `<button class="primary" data-act="addToWeek" data-id="${r.id}" data-k="${esc(UI.week)}">＋ ${esc(tripName(UI.week))}</button>` : ''}
       <button data-act="rateRecipe" data-id="${r.id}">We ate this ★</button>
       <button data-act="wish" data-id="${r.id}">${r.wish ? '♥ On wishlist' : '♡ Save for later'}</button>
       <button data-act="wake">${UI.wake ? '🔆 Screen on' : '🔅 Keep screen on'}</button>
@@ -1146,11 +1210,27 @@ function renderClassics() {
 }
 
 function openBasics() {
-  const onList = new Set(D.list.filter(l => !yes(l.checked)).map(l => l.item_id));
+  const onList = new Set(listRows('').filter(l => !yes(l.checked)).map(l => l.item_id));
   const basics = D.items.filter(i => yes(i.weekly));
   openModal(`<h2 style="margin-top:0">Weekly basics</h2>
     <p class="muted small">Added automatically to every new list. Tap to add one now. Change which items are weekly in <a href="#/items" data-act="closeModal">Items</a>.</p>
     ${basics.map(i => `<div class="li"><span class="name">${esc(i.name)}</span>${onList.has(i.id) ? '<span class="badge good">on list</span>' : `<button class="small" data-act="addItemToList" data-id="${i.id}">＋ add</button>`}</div>`).join('') || '<p class="muted">No weekly items yet.</p>'}`);
+}
+
+/** New / edit extra shopping trip. */
+function tripForm(t) {
+  const y = new Date().getFullYear();
+  const quick = [['🎄 Christmas', y + '-12-23'], ['🎆 New Year', y + '-12-30'], ['🎂 Birthday', ''], ['🎉 Party', ''], ['🐣 Easter', '']];
+  openModal(`<h2 style="margin-top:0">${t.id ? 'Edit trip' : 'Extra shopping trip'}</h2>
+    <p class="muted small">Its own plan and its own shopping list, kept apart from the weekly ones.</p>
+    ${t.id ? '' : `<div class="chips wrap">${quick.map(([n, d]) => `<button class="chip" data-act="tripQuick" data-name="${esc(n)}" data-date="${d}">${esc(n)}</button>`).join('')}</div>`}
+    <div class="stack" style="margin-top:10px">
+      <label class="field">Name<input id="tName" value="${esc(t.name || '')}" placeholder="e.g. 🎄 Christmas"></label>
+      <label class="field">Shopping day (optional)<input id="tDate" type="date" value="${esc(t.date || '')}"></label>
+      <div class="row end">${t.id ? `<button class="ghost" data-act="tripDelete" data-k="${esc(t.id)}">Delete trip</button>` : ''}
+        <button class="ghost" data-act="closeModal">Cancel</button>
+        <button class="primary" data-act="tripSave" data-id="${esc(t.id || '')}">${t.id ? 'Save' : 'Create'}</button></div>
+    </div>`);
 }
 
 function itemForm(i) {
@@ -1177,6 +1257,37 @@ const ACT = {
 
   // week
   weekMove: el => { UI.week = addDays(UI.week, Number(el.dataset.n)); render(); },
+  tripWeeks: () => { if (isTrip(UI.week)) UI.week = UI.lastWeek || weekOf(new Date()); render(); },
+  tripOpen: el => { if (!isTrip(UI.week)) UI.lastWeek = UI.week; UI.week = el.dataset.k; render(); },
+  tripNew: () => tripForm({}),
+  tripEdit: el => tripForm(trip(el.dataset.k) || {}),
+  tripQuick: el => { $('#tName').value = el.dataset.name; if (el.dataset.date && !$('#tDate').value) $('#tDate').value = el.dataset.date; },
+  tripSave: el => {
+    const name = $('#tName').value.trim();
+    if (!name) { toast('Give the trip a name, e.g. Christmas', true); return; }
+    const id = el.dataset.id || 'x-' + Math.random().toString(36).slice(2, 9);
+    const list = trips().filter(t => t.id !== id).concat([{ id, name, date: $('#tDate').value || '' }]);
+    closeModal();
+    if (!isTrip(UI.week)) UI.lastWeek = UI.week;
+    UI.week = id;
+    saveTrips(list);
+  },
+  tripDelete: el => openModal(`<h2 style="margin-top:0">Delete ${esc(tripName(el.dataset.k))}?</h2>
+    <p>This removes its plan and its shopping list (${listRows(el.dataset.k).length} items). Your weeks and the weekly list aren't touched, and the recipes stay in the book.</p>
+    <div class="row end"><button class="ghost" data-act="closeModal">Cancel</button><button class="primary" data-act="tripDeleteGo" data-k="${esc(el.dataset.k)}">Delete</button></div>`),
+  tripDeleteGo: async el => {
+    const k = el.dataset.k;
+    closeModal();
+    const ids = listRows(k).map(l => l.id);
+    D.list = D.list.filter(l => ids.indexOf(l.id) < 0);
+    if (UI.list === k) setList('');
+    UI.week = UI.lastWeek || weekOf(new Date());
+    await saveTrips(trips().filter(t => t.id !== k));
+    if (weekEntries(k).length) await savePlan(k, []);
+    if (ids.length) await listCall('listRemove', { ids });
+    saveCache();
+  },
+  pickList: el => { setList(el.dataset.k); render(); },
   suggestWeek: () => {
     const target = num(S().dinners_per_week, 4);
     const entries = weekEntries(UI.week);
@@ -1210,9 +1321,9 @@ const ACT = {
   buildList: () => buildList(),
   listMode: el => { UI.listMode = el.dataset.m; store.set('listMode', UI.listMode); render(); window.scrollTo(0, 0); },
   freshList: () => openModal(`<h2 style="margin-top:0">Start a fresh list?</h2>
-    <p>This rebuilds the list from the week of ${esc(S().list_week)} and clears all ticks, “got it” marks and the trolley. Things you added by hand stay.</p>
+    <p>This rebuilds the list from ${UI.list ? esc(tripName(UI.list)) : 'the week of ' + esc(S().list_week)} and clears all ticks, “got it” marks and the trolley. Things you added by hand stay.</p>
     <div class="row end"><button class="ghost" data-act="closeModal">Cancel</button><button class="primary" data-act="freshListGo">Start fresh</button></div>`),
-  freshListGo: () => { closeModal(); UI.week = S().list_week; buildList('fresh'); },
+  freshListGo: () => { closeModal(); UI.week = UI.list || S().list_week; buildList('fresh'); },
   openClassics: el => openClassics(el.dataset.kind),
   clKind: el => { cl.kind = el.dataset.k; cl.cuisine = ''; cl.all = false; cl.q = ''; renderClassics(); },
   clCuisine: el => { cl.cuisine = el.dataset.k; cl.all = false; cl.q = ''; renderClassics(); },
@@ -1283,9 +1394,10 @@ const ACT = {
   },
   clearChecked: async () => {
     await flushTicks();
-    D.list = D.list.filter(l => !yes(l.checked));
+    const key = UI.list;
+    D.list = D.list.filter(l => !yes(l.checked) || String(l.list || '') !== key);
     render();
-    const { res: list, fresh } = await listCall('listClearChecked');
+    const { res: list, fresh } = await listCall('listClearChecked', { list: key });
     if (list && fresh) { D.list = withTicks(list); saveCache(); render(); }
   },
   addSugg: el => addToList({ item_id: el.dataset.id, qty: el.dataset.qty }),
@@ -1306,7 +1418,7 @@ const ACT = {
   },
   addItemToList: el => { addToList({ item_id: el.dataset.id, qty: (D.items.find(i => i.id === el.dataset.id) || {}).default_qty || '' }); closeModal(); },
   setStatus: el => setStatus([el.dataset.id], el.dataset.s),
-  allHome: () => setStatus(D.list.filter(l => !yes(l.checked) && l.status === 'check').map(l => l.id), 'home'),
+  allHome: () => setStatus(curList().filter(l => !yes(l.checked) && l.status === 'check').map(l => l.id), 'home'),
   toggleHome: () => { UI.showHome = !UI.showHome; render(); },
   editRow: el => {
     const l = D.list.find(x => x.id === el.dataset.id);
@@ -1341,7 +1453,7 @@ const ACT = {
     const missing = el.dataset.missing === '1';
     if (missing) await flushTicks();
     if (missing && Object.keys(TICKS).length) { el.disabled = false; toast('No signal – your ticks aren’t saved yet. Try again when you’re online.', true); return; }
-    const r = await run('emailList', { missing });
+    const r = await run('emailList', { missing, list: UI.list, title: UI.list ? tripName(UI.list) : '' });
     el.disabled = false;
     if (r) toast((missing ? r.count + ' still to buy – sent to ' : 'Sent to ') + r.sent_to);
   },
@@ -1354,9 +1466,10 @@ const ACT = {
   step: el => { const n = Number(el.dataset.n); UI.step[el.dataset.id] = UI.step[el.dataset.id] === n ? undefined : n; render(); },
   addToWeek: el => {
     const r = recipe(el.dataset.id);
-    UI.week = weekOf(new Date());
-    savePlan(UI.week, weekEntries(UI.week).concat([planEntry(r, groupOf(r.type), UI.portions[r.id])]));
-    toast('Added to this week');
+    const k = el.dataset.k;
+    if (!k) UI.week = weekOf(new Date());
+    savePlan(k || UI.week, weekEntries(k || UI.week).concat([planEntry(r, groupOf(r.type), UI.portions[r.id])]));
+    toast('Added to ' + (k ? tripName(k) : 'this week'));
   },
   wish: el => {
     const r = recipe(el.dataset.id);
@@ -1530,7 +1643,7 @@ async function pickDone(r, freeText) {
 
 async function addToList(row) {
   const it = row.item_id ? D.items.find(i => i.id === row.item_id) : findItem(row.name);
-  const payload = { rows: [{ item_id: it ? it.id : '', name: it ? it.name : row.name, aisle: row.aisle || (it && it.aisle) || 'Other', qty: row.qty || '', note: row.note || '', source: 'manual' }] };
+  const payload = { rows: [{ item_id: it ? it.id : '', name: it ? it.name : row.name, aisle: row.aisle || (it && it.aisle) || 'Other', qty: row.qty || '', note: row.note || '', source: 'manual', list: UI.list }] };
   const q = $('#lq');
   if (q) q.value = '';
   const sugg = $('#lsugg');
@@ -1670,7 +1783,7 @@ document.addEventListener('click', e => {
 let swipe = null;
 document.addEventListener('touchstart', e => {
   const t = e.touches[0];
-  const busy = e.touches.length > 1 || route().name !== 'week' || !$('#modal').hidden || e.target.closest('input, textarea, select, .chips, .stepper');
+  const busy = e.touches.length > 1 || route().name !== 'week' || isTrip(UI.week) || !$('#modal').hidden || e.target.closest('input, textarea, select, .chips, .stepper');
   swipe = busy ? null : { x: t.clientX, y: t.clientY, at: Date.now() };
 }, { passive: true });
 document.addEventListener('touchend', e => {

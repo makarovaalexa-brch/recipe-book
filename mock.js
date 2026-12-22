@@ -121,10 +121,11 @@ const Mock = (() => {
     listUpdate: (d, { id: lid, fields }) => Object.assign(d.list.find(l => l.id === lid) || {}, fields),
     listStatus: (d, { ids, status }) => { d.list.forEach(l => { if (ids.indexOf(l.id) >= 0) l.status = status; }); return d.list; },
     listRemove: (d, { ids }) => { d.list = d.list.filter(l => ids.indexOf(l.id) < 0); return true; },
-    listClearChecked: d => { d.list = d.list.filter(l => !l.checked); return d.list; },
-    listBuild: (d, { rows }) => {
-      d.list = d.list.filter(l => !l.checked && ['recipe', 'basic'].indexOf(l.source) < 0)
-        .concat(rows.map(r => Object.assign({ qty: '', unit: '', note: '' }, r, { id: id(), checked: false, added: day(0) })));
+    listClearChecked: (d, { list }) => { d.list = d.list.filter(l => !l.checked || (l.list || '') !== (list || '')); return d.list; },
+    listBuild: (d, { rows, list }) => {
+      const L = list || '';
+      d.list = d.list.filter(l => (l.list || '') !== L || (!l.checked && ['recipe', 'basic'].indexOf(l.source) < 0))
+        .concat(rows.map(r => Object.assign({ qty: '', unit: '', note: '' }, r, { id: id(), checked: false, added: day(0), list: L })));
       return d.list;
     },
     emailList: () => { throw new Error('Email needs the Google back end – see Settings → Connection.'); },

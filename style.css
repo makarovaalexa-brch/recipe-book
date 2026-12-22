@@ -315,3 +315,9 @@ button.weeknav:hover { background: var(--soft); }
 .modes button { flex: 1; border: 0; border-radius: 999px; padding: 9px 0; background: transparent; color: var(--muted); font-size: .95rem; }
 .modes button.on { background: var(--accent); color: var(--accent-ink); }
 .li[data-act="tick"] { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+
+/* Weeks / extra trips switcher (Week tab) and weekly / trip lists (List tab) */
+.chips.trips { gap: 8px; padding: 0 0 12px; }
+.chips.trips .chip { border: 1px solid var(--line); padding: 5px 12px; border-radius: 999px; letter-spacing: .04em; text-transform: none; font-size: .85rem; color: var(--ink); }
+.chips.trips .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chips.trips .chip.on .muted { color: rgba(255, 255, 255, .8); }
